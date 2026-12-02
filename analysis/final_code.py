@@ -1,170 +1,241 @@
-import os
+#!/usr/bin/env python3
+"""Functional characterization of DNA/RNA FASTA sequences.
+
+The pipeline performs sequence QC, complete forward-strand ORF discovery,
+translation, optional NCBI BLASTp, and text report generation.
+"""
+from __future__ import annotations
+
+import argparse
 import sys
+import time
+from pathlib import Path
+
 from Bio import SeqIO
-from Bio.SeqUtils import gc_fraction
-from Bio.Blast import NCBIWWW, NCBIXML
+from Bio.Blast import NCBIXML, NCBIWWW
+from Bio.Seq import Seq
 from Bio.SeqRecord import SeqRecord
+from Bio.SeqUtils import gc_fraction
 
-# CONFIGURATION
-INPUT_FILE = "rat.fasta"
-OUTPUT_PROTEIN = "protein.fasta"
-BLAST_XML = "blast_result.xml"
-REPORT_FILE = "functional_annotation.txt"
-QC_FILE = "qc_summary.txt"
-
-# STEP 1: Read DNA sequence
-
-print(f"Reading {INPUT_FILE}...")
-
-try:
-    dna_record = SeqIO.read(INPUT_FILE, "fasta")
-except ValueError:
-    print(" Error: Input file contains multiple sequences. Use SeqIO.parse().")
-    sys.exit()
-except FileNotFoundError:
-    print(f" Error: File '{INPUT_FILE}' not found.")
-    sys.exit()
-
-dna_seq = dna_record.seq
-print(f"Sequence ID: {dna_record.id}")
-print(f" DNA Length: {len(dna_seq)} bp")
+STOP_CODONS = {"TAA", "TAG", "TGA"}
+START_CODON = "ATG"
 
 
-# STEP 2: Quality check (GC%)
-
-gc = gc_fraction(dna_seq) * 100
-print(f" GC Content: {gc:.2f}%")
-
-# Generate QC Summary File
-try:
-    with open(QC_FILE, "w") as qc_out:
-        qc_out.write("SEQUENCE QUALITY CONTROL REPORT\n")
-        qc_out.write("=================================\n\n")
-        qc_out.write(f"Sequence ID: {dna_record.id}\n")
-        qc_out.write(f"DNA Length : {len(dna_seq)} bp\n")
-        qc_out.write(f"GC Content : {gc:.2f}%\n")
-        
-
-    print(f" Basic QC metrics saved to: {QC_FILE}")
-
-except Exception as e:
-    print(f" Error writing QC file: {e}")
-# STEP 3: DNA validation
-
-if len(dna_seq) < 100:  # Lowered limit for testing
-    print(" Sequence too short. Analysis stopped.")
-    sys.exit()
-
-
-# STEP 4: Translate DNA -> Protein (ORF Finder)
-
-print("\nTranslating DNA to protein (searching for longest ORF)...")
-
-# Logic: Check all 3 reading frames, split by stop codons (*), find longest string starting with M
-frames = [0, 1, 2]
-candidates = []
-
-for frame in frames:
-    # Translate full length of this frame
-    # (pad sequence with N if needed to make length multiple of 3)
-    seq_len = len(dna_seq)
-    remainder = (seq_len - frame) % 3
-    if remainder != 0:
-        # Just slice off the end for translation purposes
-        trimmed_seq = dna_seq[frame : seq_len - remainder]
-    else:
-        trimmed_seq = dna_seq[frame:]
-        
-    full_trans = trimmed_seq.translate(table=1)
-    
-    # Split translation at stop codons
-    parts = full_trans.split("*")
-    
-    # Check each part for a Start Codon (M)
-    for part in parts:
-        if "M" in part:
-            start_index = part.find("M")
-            candidates.append(part[start_index:])
-
-if candidates:
-    protein_seq = max(candidates, key=len)
-    print(f" ORF Found! Protein Length: {len(protein_seq)} aa")
-else:
-    print("⚠️ No valid ORF found. Translating raw sequence.")
-    protein_seq = dna_seq.translate(to_stop=True)
-    print(f"Protein Length: {len(protein_seq)} aa")
-
-# Save protein FASTA
-protein_record = SeqRecord(
-    protein_seq,
-    id=f"{dna_record.id}_protein",
-    description="Translated_ORF"
-)
-SeqIO.write(protein_record, OUTPUT_PROTEIN, "fasta")
-print(f" Saved protein sequence to: {OUTPUT_PROTEIN}")
-
-
-# STEP 5: Homology search (ONLINE BLASTp)
-
-print(f"\n Submitting {len(protein_seq)} aa to NCBI BLASTp...")
-print("   (Please wait... this commonly takes 1-5 minutes)")
-
-try:
-    result_handle = NCBIWWW.qblast(
-        program="blastp",
-        database="nr",
-        sequence=protein_seq
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Quality-check FASTA sequences, find ORFs, translate and optionally run BLASTp."
     )
-    
-    with open(BLAST_XML, "w") as out_handle:
-        out_handle.write(result_handle.read())
-    
-    print(f" BLAST search completed. Results saved to {BLAST_XML}")
+    parser.add_argument("--input", type=Path, default=Path("data/rat.fasta"),
+                        help="Input DNA/RNA FASTA file (default: data/rat.fasta)")
+    parser.add_argument("--output-dir", type=Path, default=Path("results"),
+                        help="Directory for generated files (default: results)")
+    parser.add_argument("--blast", action="store_true",
+                        help="Submit translated proteins to NCBI BLASTp (requires internet).")
+    parser.add_argument("--email", default=None,
+                        help="Contact email for NCBI usage identification (recommended).")
+    parser.add_argument("--min-length", type=int, default=100,
+                        help="Minimum nucleotide length for analysis (default: 100).")
+    parser.add_argument("--delay", type=float, default=10.0,
+                        help="Seconds to wait between BLAST submissions (default: 10).")
+    return parser.parse_args()
 
-except Exception as e:
-    print(f" BLAST Connection Error: {e}")
-    print("Check your internet connection or try again later.")
-    sys.exit()
+
+def clean_sequence(sequence: Seq) -> Seq:
+    """Normalize DNA/RNA symbols and reject characters outside IUPAC nucleotide codes."""
+    text = str(sequence).upper().replace("U", "T").replace(" ", "").replace("\n", "")
+    allowed = set("ACGTRYSWKMBDHVN")
+    invalid = sorted(set(text) - allowed)
+    if invalid:
+        raise ValueError(f"Sequence contains unsupported characters: {', '.join(invalid)}")
+    if not text:
+        raise ValueError("Sequence is empty.")
+    return Seq(text)
 
 
-# STEP 6: Functional Annotation Report
+def find_complete_orfs(sequence: Seq) -> list[dict]:
+    """Find complete ATG-to-stop ORFs in the three forward reading frames.
 
-print("\nParsing BLAST results and generating report...")
+    Each start codon is paired with the first in-frame stop codon downstream.
+    The input project uses a transcript/mRNA sequence, so reverse-complement
+    frames are intentionally not searched.
+    """
+    dna = str(sequence).upper().replace("U", "T")
+    found: list[dict] = []
 
-try:
-    with open(BLAST_XML) as result_handle:
-        blast_record = NCBIXML.read(result_handle)
+    for frame in range(3):
+        for start in range(frame, len(dna) - 2, 3):
+            if dna[start:start + 3] != START_CODON:
+                continue
+            for stop in range(start + 3, len(dna) - 2, 3):
+                if dna[stop:stop + 3] in STOP_CODONS:
+                    coding_dna = dna[start:stop + 3]
+                    protein = str(Seq(coding_dna).translate(to_stop=True))
+                    found.append({
+                        "frame": frame + 1,
+                        "start": start + 1,
+                        "end": stop + 3,
+                        "nt_length_including_stop": len(coding_dna),
+                        "protein": protein,
+                    })
+                    break
 
-    with open(REPORT_FILE, "w") as out:
-        out.write("FUNCTIONAL ANNOTATION REPORT\n")
-        out.write("="*50 + "\n\n")
-        out.write(f"Query ID: {blast_record.query}\n")
-        out.write(f"Query Length: {blast_record.query_length} aa\n")
-        out.write(f"Database: {blast_record.database}\n\n")
+    return sorted(found, key=lambda item: len(item["protein"]), reverse=True)
 
-        if not blast_record.alignments:
-            out.write("No significant hits found.\n")
-            print("No hits found in BLAST database.")
+
+def write_qc_report(records: list[SeqRecord], cleaned: list[Seq], output: Path) -> None:
+    lines = ["SEQUENCE QUALITY CONTROL REPORT", "=" * 34, ""]
+    for record, sequence in zip(records, cleaned):
+        gc = gc_fraction(sequence) * 100
+        counts = {base: str(sequence).count(base) for base in "ACGTN"}
+        lines.extend([
+            f"Sequence ID : {record.id}",
+            f"Description : {record.description}",
+            f"Length      : {len(sequence)} bp",
+            f"GC content  : {gc:.2f}%",
+            "Base counts : " + ", ".join(f"{base}={count}" for base, count in counts.items()),
+            "",
+        ])
+    output.write_text("\n".join(lines), encoding="utf-8")
+
+
+def run_blast(protein: SeqRecord, output_xml: Path, email: str | None) -> list[dict]:
+    """Run NCBI BLASTp and return up to five top HSP summaries."""
+    kwargs = {"program": "blastp", "database": "nr", "sequence": protein.seq}
+    if email:
+        kwargs["email"] = email
+
+    result_handle = NCBIWWW.qblast(**kwargs)
+    try:
+        output_xml.write_text(result_handle.read(), encoding="utf-8")
+    finally:
+        result_handle.close()
+
+    with output_xml.open(encoding="utf-8") as handle:
+        blast_record = NCBIXML.read(handle)
+
+    hits = []
+    for alignment in blast_record.alignments:
+        if not alignment.hsps:
+            continue
+        hsp = alignment.hsps[0]
+        coverage = (
+            (hsp.query_end - hsp.query_start + 1)
+            / max(blast_record.query_length, 1) * 100
+        )
+        identity = hsp.identities / max(hsp.align_length, 1) * 100
+        hits.append({
+            "title": alignment.title,
+            "accession": alignment.accession,
+            "evalue": hsp.expect,
+            "identity": identity,
+            "coverage": coverage,
+            "alignment_length": hsp.align_length,
+            "bit_score": hsp.bits,
+        })
+        if len(hits) == 5:
+            break
+    return hits
+
+
+def main() -> int:
+    args = parse_args()
+    if args.min_length < 1:
+        print("Error: --min-length must be positive.", file=sys.stderr)
+        return 2
+    if not args.input.is_file():
+        print(f"Error: input FASTA file not found: {args.input}", file=sys.stderr)
+        return 2
+
+    try:
+        records = list(SeqIO.parse(args.input, "fasta"))
+        if not records:
+            raise ValueError("No FASTA records were found.")
+        cleaned = [clean_sequence(record.seq) for record in records]
+    except (ValueError, OSError) as error:
+        print(f"Input error: {error}", file=sys.stderr)
+        return 2
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    write_qc_report(records, cleaned, args.output_dir / "qc_summary.txt")
+
+    protein_records: list[SeqRecord] = []
+    report_lines = [
+        "FUNCTIONAL ANNOTATION REPORT",
+        "=" * 50,
+        "",
+        "ORF prediction uses complete ATG-to-stop ORFs in the three forward frames.",
+        "Protein function is inferred from sequence similarity, not experimentally validated.",
+        "",
+    ]
+
+    for record, sequence in zip(records, cleaned):
+        report_lines.extend([f"Input sequence: {record.id}", f"Length: {len(sequence)} bp"])
+        if len(sequence) < args.min_length:
+            report_lines.extend([f"Skipped: shorter than {args.min_length} bp.", ""])
+            continue
+
+        orfs = find_complete_orfs(sequence)
+        if not orfs:
+            report_lines.extend(["No complete forward-strand ATG-to-stop ORF found.", ""])
+            continue
+
+        best = orfs[0]
+        protein_record = SeqRecord(
+            Seq(best["protein"]),
+            id=f"{record.id}_ORF1",
+            description=f"frame={best['frame']};nt={best['start']}-{best['end']}",
+        )
+        protein_records.append(protein_record)
+        report_lines.extend([
+            f"Selected ORF: frame {best['frame']}",
+            f"Coordinates: {best['start']}-{best['end']} (1-based, inclusive; stop included in DNA)",
+            f"Protein length: {len(best['protein'])} aa",
+            f"Other complete ORFs found: {len(orfs) - 1}",
+        ])
+
+        if args.blast:
+            xml_path = args.output_dir / f"{record.id}_blast.xml"
+            try:
+                hits = run_blast(protein_record, xml_path, args.email)
+                if not hits:
+                    report_lines.append("BLASTp: no alignments returned.")
+                else:
+                    report_lines.append("Top BLASTp hits:")
+                    for index, hit in enumerate(hits, 1):
+                        report_lines.extend([
+                            f"{index}. {hit['title']}",
+                            f"   Accession: {hit['accession']}",
+                            f"   Identity: {hit['identity']:.2f}%",
+                            f"   Query coverage: {hit['coverage']:.2f}%",
+                            f"   E-value: {hit['evalue']:.3g}",
+                            f"   Alignment length: {hit['alignment_length']} aa",
+                            f"   Bit score: {hit['bit_score']:.1f}",
+                        ])
+            except Exception as error:
+                report_lines.append(f"BLASTp failed for {record.id}: {error}")
+            if args.delay > 0:
+                time.sleep(args.delay)
         else:
-            out.write(f"Found {len(blast_record.alignments)} hits. Showing Top 5:\n\n")
-            
-            count = 0
-            for alignment in blast_record.alignments:
-                for hsp in alignment.hsps:
-                    count += 1
-                    out.write(f"Hit #{count}: {alignment.title[:80]}...\n") # Truncate long titles
-                    out.write(f"Accession: {alignment.accession}\n")
-                    out.write(f"E-value: {hsp.expect}\n")
-                    out.write(f"Identity: {hsp.identities}/{hsp.align_length} ({hsp.identities/hsp.align_length:.1%})\n")
-                    out.write("-" * 40 + "\n")
-                    
-                    if count >= 5: break 
-                if count >= 5: break
-                
-    print(f" Analysis Complete! Open '{REPORT_FILE}' to see results.")
+            report_lines.append(
+                "BLASTp not run. Re-run with --blast to perform online similarity search."
+            )
+        report_lines.append("")
 
-except Exception as e:
-    print(f" Error parsing XML: {e}")
+    if protein_records:
+        SeqIO.write(protein_records, args.output_dir / "protein.fasta", "fasta")
+    else:
+        report_lines.append("No protein FASTA was generated because no complete ORF was found.")
+
+    (args.output_dir / "functional_annotation.txt").write_text(
+        "\n".join(report_lines) + "\n", encoding="utf-8"
+    )
+    print(f"QC report: {args.output_dir / 'qc_summary.txt'}")
+    print(f"Functional report: {args.output_dir / 'functional_annotation.txt'}")
+    if protein_records:
+        print(f"Translated proteins: {args.output_dir / 'protein.fasta'}")
+    print("Analysis finished.")
+    return 0
 
 
-    
+if __name__ == "__main__":
+    raise SystemExit(main())
